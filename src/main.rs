@@ -1,0 +1,663 @@
+use eframe::egui;
+use printpdf::*;
+use std::fs::File;
+use std::io::BufWriter;
+
+const A4_WIDTH_MM: f32 = 210.0;
+const A4_HEIGHT_MM: f32 = 297.0;
+
+const PX_PER_MM: f32 = 3.0;
+const PAGE_WIDTH: f32 = A4_WIDTH_MM * PX_PER_MM;
+const PAGE_HEIGHT: f32 = A4_HEIGHT_MM * PX_PER_MM;
+const PAGE_GAP: f32 = 24.0;
+
+#[derive(Clone)]
+struct Stroke {
+    points: Vec<egui::Pos2>,
+    color: egui::Color32,
+    thickness: f32,
+}
+
+#[derive(Default)]
+struct Page {
+    strokes: Vec<Stroke>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutDirection {
+    Vertical,
+    Horizontal,
+}
+
+struct PenNoteApp {
+    pages: Vec<Page>,
+    active_page: usize,
+    active_stroke: Option<(usize, Stroke)>,
+    current_color: egui::Color32,
+    current_thickness: f32,
+    zoom: f32,
+    pan_offset: egui::Vec2,
+    canvas_rect: egui::Rect,
+    layout_direction: LayoutDirection,
+    status_msg: String,
+    zoom_anchor: Option<egui::Pos2>,
+    zoom_start_zoom: f32,
+    page_rotation: f32,
+    confirm_quit: bool,
+    allow_close: bool,
+    last_written_page: Option<usize>,
+}
+
+impl Default for PenNoteApp {
+    fn default() -> Self {
+        Self {
+            pages: vec![Page::default()],
+            active_page: 0,
+            active_stroke: None,
+            current_color: egui::Color32::from_rgb(20, 20, 25),
+            current_thickness: 2.0,
+            zoom: 1.0,
+            pan_offset: egui::Vec2::ZERO,
+            canvas_rect: egui::Rect::ZERO,
+            layout_direction: LayoutDirection::Vertical,
+            status_msg: String::from("Ready"),
+            zoom_anchor: None,
+            zoom_start_zoom: 1.0,
+            page_rotation: 0.0,
+            confirm_quit: false,
+            allow_close: false,
+            last_written_page: None,
+        }
+    }
+}
+
+fn rotate_vec(v: egui::Vec2, degrees: f32) -> egui::Vec2 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    egui::vec2(cos * v.x - sin * v.y, sin * v.x + cos * v.y)
+}
+
+fn rotated_page_size(degrees: f32, zoom: f32) -> egui::Vec2 {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    egui::vec2(
+        PAGE_WIDTH * cos.abs() + PAGE_HEIGHT * sin.abs(),
+        PAGE_WIDTH * sin.abs() + PAGE_HEIGHT * cos.abs(),
+    ) * zoom
+}
+
+impl PenNoteApp {
+    fn export_pdf(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let (doc, page1, layer1) = PdfDocument::new(
+            "PenNote Export",
+            Mm(A4_WIDTH_MM),
+            Mm(A4_HEIGHT_MM),
+            "Layer 1",
+        );
+
+        for (idx, page) in self.pages.iter().enumerate() {
+            let current_layer = if idx == 0 {
+                doc.get_page(page1).get_layer(layer1)
+            } else {
+                let (p, l) = doc.add_page(Mm(A4_WIDTH_MM), Mm(A4_HEIGHT_MM), "Layer 1");
+                doc.get_page(p).get_layer(l)
+            };
+
+            for stroke in &page.strokes {
+                if stroke.points.len() < 2 {
+                    continue;
+                }
+
+                let r = stroke.color.r() as f32 / 255.0;
+                let g = stroke.color.g() as f32 / 255.0;
+                let b = stroke.color.b() as f32 / 255.0;
+                current_layer.set_outline_color(Color::Rgb(Rgb::new(r, g, b, None)));
+
+                let thickness_mm = stroke.thickness / PX_PER_MM;
+                current_layer.set_outline_thickness(thickness_mm * 2.83465);
+
+                let pdf_points: Vec<(Point, bool)> = stroke
+                    .points
+                    .iter()
+                    .map(|p| {
+                        let x_mm = p.x / PX_PER_MM;
+                        let y_mm = A4_HEIGHT_MM - (p.y / PX_PER_MM);
+                        (Point::new(Mm(x_mm), Mm(y_mm)), false)
+                    })
+                    .collect();
+
+                let line = Line {
+                    points: pdf_points,
+                    is_closed: false,
+                };
+
+                current_layer.add_line(line);
+            }
+        }
+
+        let file = File::create(path)?;
+        doc.save(&mut BufWriter::new(file))?;
+        Ok(())
+    }
+
+    fn save_pdf_dialog(&mut self) -> bool {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Save PDF")
+            .set_file_name("pennote_export.pdf")
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        {
+            match self.export_pdf(&path) {
+                Ok(_) => {
+                    self.status_msg = format!("Saved to {}", path.display());
+                    true
+                }
+                Err(e) => {
+                    self.status_msg = format!("Export error: {}", e);
+                    false
+                }
+            }
+        } else {
+            self.status_msg = "Save canceled".into();
+            false
+        }
+    }
+
+    fn undo(&mut self) {
+        self.active_stroke = None;
+        if let Some(last_non_empty) = self.pages.iter_mut().rev().find(|p| !p.strokes.is_empty()) {
+            last_non_empty.strokes.pop();
+            self.status_msg = "Undid last stroke".into();
+        } else {
+            self.status_msg = "Nothing to undo".into();
+        }
+    }
+
+    fn reposition_to_last_written(&mut self) {
+        let Some(page_idx) = self.last_written_page else {
+            self.status_msg = "No written page yet".into();
+            return;
+        };
+        let Some(canvas) = (self.canvas_rect.width() > 0.0).then_some(self.canvas_rect) else {
+            self.status_msg = "Canvas not ready".into();
+            return;
+        };
+
+        let zoom = self.zoom;
+        let gap = PAGE_GAP * zoom;
+        let mut cursor = match self.layout_direction {
+            LayoutDirection::Vertical => canvas.top() + gap,
+            LayoutDirection::Horizontal => canvas.left() + gap,
+        };
+
+        let mut target_base_center = None;
+        for idx in 0..self.pages.len() {
+            let size = rotated_page_size(self.page_rotation, zoom);
+            let base_center = match self.layout_direction {
+                LayoutDirection::Vertical => egui::pos2(canvas.center().x, cursor),
+                LayoutDirection::Horizontal => egui::pos2(cursor, canvas.center().y),
+            };
+            if idx == page_idx {
+                target_base_center = Some(base_center);
+                break;
+            }
+            match self.layout_direction {
+                LayoutDirection::Vertical => cursor += size.y + gap,
+                LayoutDirection::Horizontal => cursor += size.x + gap,
+            }
+        }
+
+        if let Some(base_center) = target_base_center {
+            self.pan_offset = canvas.center() - base_center;
+            self.active_page = page_idx;
+            self.status_msg = format!("Repositioned to Page {}", page_idx + 1);
+        } else {
+            self.status_msg = "Last written page not found".into();
+        }
+    }
+
+    fn show_pages(&mut self, ui: &mut egui::Ui, navigating: bool) {
+        let zoom = self.zoom;
+        let pan_offset = self.pan_offset;
+        let gap = PAGE_GAP * zoom;
+        let viewport = ui.available_rect_before_wrap();
+        self.canvas_rect = viewport;
+        let layout = self.layout_direction;
+        let mut cursor = match layout {
+            LayoutDirection::Vertical => viewport.top() + gap,
+            LayoutDirection::Horizontal => viewport.left() + gap,
+        };
+
+        let mut auto_add_page = false;
+
+        for page_idx in 0..self.pages.len() {
+            let rotation = self.page_rotation;
+            let size = rotated_page_size(rotation, zoom);
+            let base_center = match layout {
+                LayoutDirection::Vertical => egui::pos2(viewport.center().x, cursor),
+                LayoutDirection::Horizontal => egui::pos2(cursor, viewport.center().y),
+            };
+            let rect = egui::Rect::from_center_size(base_center + pan_offset, size);
+            let response = ui.interact(rect, ui.id().with(("page", page_idx)), egui::Sense::drag());
+            match layout {
+                LayoutDirection::Vertical => cursor += size.y + gap,
+                LayoutDirection::Horizontal => cursor += size.x + gap,
+            }
+
+            let center = rect.center();
+            let page_center = egui::vec2(PAGE_WIDTH * 0.5, PAGE_HEIGHT * 0.5);
+            let to_screen = |p: egui::Vec2| center + rotate_vec((p - page_center) * zoom, rotation);
+            let to_local = |pos: egui::Pos2| {
+                let p = page_center + rotate_vec((pos - center) / zoom, -rotation);
+                egui::pos2(p.x, p.y)
+            };
+            let in_page =
+                |p: egui::Pos2| p.x >= 0.0 && p.x <= PAGE_WIDTH && p.y >= 0.0 && p.y <= PAGE_HEIGHT;
+            let paint_stroke = |painter: &egui::Painter, stroke: &Stroke| {
+                let screen_pts: Vec<egui::Pos2> = stroke
+                    .points
+                    .iter()
+                    .map(|p| to_screen(p.to_vec2()))
+                    .collect();
+                let Some(first) = screen_pts.first() else {
+                    return;
+                };
+                let width = stroke.thickness * zoom;
+                painter.add(egui::Shape::line(
+                    screen_pts.clone(),
+                    egui::Stroke::new(width, stroke.color),
+                ));
+                for point in std::iter::once(first).chain(screen_pts.last()) {
+                    painter.add(egui::Shape::circle_filled(
+                        *point,
+                        width * 0.5,
+                        stroke.color,
+                    ));
+                }
+            };
+
+            let painter = ui.painter_at(rect);
+
+            let border_color = if page_idx == self.active_page {
+                egui::Color32::from_rgb(120, 170, 255)
+            } else {
+                egui::Color32::from_rgb(180, 180, 180)
+            };
+            let corners = [
+                egui::vec2(0.0, 0.0),
+                egui::vec2(PAGE_WIDTH, 0.0),
+                egui::vec2(PAGE_WIDTH, PAGE_HEIGHT),
+                egui::vec2(0.0, PAGE_HEIGHT),
+            ];
+            let polygon: Vec<egui::Pos2> =
+                corners.iter().map(|&corner| to_screen(corner)).collect();
+            painter.add(egui::Shape::convex_polygon(
+                polygon,
+                egui::Color32::WHITE,
+                egui::Stroke::new(1.0, border_color),
+            ));
+
+            painter.text(
+                to_screen(egui::vec2(PAGE_WIDTH - 12.0, PAGE_HEIGHT - 10.0)),
+                egui::Align2::RIGHT_BOTTOM,
+                format!("Page {}", page_idx + 1),
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_gray(160),
+            );
+
+            if !navigating && response.drag_started() {
+                self.active_page = page_idx;
+                if let Some(pos) = response.interact_pointer_pos()
+                    && let local_pos = to_local(pos)
+                    && in_page(local_pos)
+                {
+                    self.active_stroke = Some((
+                        page_idx,
+                        Stroke {
+                            points: vec![local_pos],
+                            color: self.current_color,
+                            thickness: self.current_thickness,
+                        },
+                    ));
+                }
+            } else if !navigating
+                && response.clicked()
+                && self.active_stroke.is_none()
+                && let Some(pos) = response.interact_pointer_pos()
+                && let local_pos = to_local(pos)
+                && in_page(local_pos)
+            {
+                self.active_page = page_idx;
+                let p = local_pos;
+                self.pages[page_idx].strokes.push(Stroke {
+                    points: vec![p, egui::pos2(p.x + 0.01, p.y + 0.01)],
+                    color: self.current_color,
+                    thickness: self.current_thickness,
+                });
+                self.last_written_page = Some(page_idx);
+                if page_idx == self.pages.len() - 1 {
+                    auto_add_page = true;
+                }
+            } else if !navigating
+                && response.dragged()
+                && let Some((active_idx, ref mut stroke)) = self.active_stroke
+                && active_idx == page_idx
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                let local_pos = to_local(pos);
+                if in_page(local_pos)
+                    && stroke
+                        .points
+                        .last()
+                        .is_none_or(|last| last.distance(local_pos) > 0.5)
+                {
+                    stroke.points.push(local_pos);
+                }
+            } else if !navigating
+                && (response.drag_stopped() || response.clicked())
+                && let Some((active_idx, mut stroke)) = self.active_stroke.take()
+                && active_idx == page_idx
+                && !stroke.points.is_empty()
+            {
+                if stroke.points.len() == 1 {
+                    let p = stroke.points[0];
+                    stroke.points.push(egui::pos2(p.x + 0.01, p.y + 0.01));
+                }
+                self.pages[page_idx].strokes.push(stroke);
+                self.last_written_page = Some(page_idx);
+                if page_idx == self.pages.len() - 1 {
+                    auto_add_page = true;
+                }
+            }
+
+            for stroke in &self.pages[page_idx].strokes {
+                paint_stroke(&painter, stroke);
+            }
+
+            if let Some((active_idx, ref stroke)) = self.active_stroke
+                && active_idx == page_idx
+            {
+                paint_stroke(&painter, stroke);
+            }
+
+            if !navigating
+                && let Some(pos) = response
+                    .hover_pos()
+                    .or_else(|| response.interact_pointer_pos())
+                && in_page(to_local(pos))
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                let radius = (self.current_thickness * zoom * 0.5).max(1.0);
+                painter.circle(
+                    pos,
+                    radius,
+                    egui::Color32::TRANSPARENT,
+                    egui::Stroke::new(1.0, self.current_color),
+                );
+            }
+        }
+
+        if auto_add_page {
+            self.pages.push(Page::default());
+        }
+    }
+}
+
+impl eframe::App for PenNoteApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && !self.allow_close {
+            self.confirm_quit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
+        let undo_shortcut = ctx.input(|i| {
+            let modifiers = i.modifiers;
+            (modifiers.ctrl || modifiers.command) && i.key_pressed(egui::Key::Z) && !modifiers.shift
+        });
+        if undo_shortcut {
+            self.undo();
+        }
+
+        ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+        });
+        let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
+        let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let pen_button_down = ctx.input(|i| {
+            i.pointer.middle_down()
+                || i.pointer.secondary_down()
+                || i.pointer.button_down(egui::PointerButton::Extra1)
+                || i.pointer.button_down(egui::PointerButton::Extra2)
+        });
+        let zooming = ctrl_down && pen_button_down && !space_down;
+        let panning = space_down || (pen_button_down && !ctrl_down);
+        let navigating = panning || zooming;
+        let pointer_delta = ctx.input(|i| i.pointer.delta());
+
+        if zooming {
+            if self.zoom_anchor.is_none() {
+                self.zoom_anchor = ctx
+                    .input(|i| i.pointer.latest_pos().or_else(|| i.pointer.press_origin()))
+                    .or_else(|| {
+                        let c = self.canvas_rect;
+                        (c.width() > 0.0).then_some(c.center())
+                    });
+                self.zoom_start_zoom = self.zoom;
+            }
+            let canvas = if self.canvas_rect.width() > 0.0 {
+                self.canvas_rect
+            } else {
+                ctx.screen_rect()
+            };
+            let center = canvas.center();
+            let layout_origin = match self.layout_direction {
+                LayoutDirection::Vertical => egui::vec2(0.0, canvas.top() - center.y),
+                LayoutDirection::Horizontal => egui::vec2(canvas.left() - center.x, 0.0),
+            };
+            if let Some(anchor_pos) = self.zoom_anchor {
+                let current_pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(anchor_pos);
+                let drag = current_pos - anchor_pos;
+                let dist = if drag.x.abs() > drag.y.abs() {
+                    drag.x
+                } else {
+                    -drag.y
+                };
+                let old_zoom = self.zoom;
+                let new_zoom = (self.zoom_start_zoom * (dist * 0.005).exp()).clamp(0.25, 4.0);
+                let scale = new_zoom / old_zoom;
+                let anchor = anchor_pos - center - layout_origin;
+                self.pan_offset = anchor * (1.0 - scale) + self.pan_offset * scale;
+                self.zoom = new_zoom;
+            }
+            self.active_stroke = None;
+        } else {
+            self.zoom_anchor = None;
+        }
+
+        if panning {
+            self.pan_offset += pointer_delta;
+            self.active_stroke = None;
+        }
+
+        let scroll_delta = ctx.input(|i| i.smooth_scroll_delta);
+        self.pan_offset -= scroll_delta;
+
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("PenNote");
+                ui.separator();
+
+                let colors = [
+                    ("Black", egui::Color32::from_rgb(20, 20, 25)),
+                    ("Blue", egui::Color32::from_rgb(25, 90, 210)),
+                    ("Red", egui::Color32::from_rgb(210, 45, 45)),
+                    ("Green", egui::Color32::from_rgb(30, 150, 70)),
+                ];
+
+                for (name, color) in colors {
+                    let selected = self.current_color == color;
+                    let btn = egui::Button::new(name).fill(if selected {
+                        color
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    });
+                    if ui.add(btn).clicked() {
+                        self.current_color = color;
+                    }
+                }
+
+                ui.separator();
+                ui.label("Size:");
+                ui.add(
+                    egui::Slider::new(&mut self.current_thickness, 1.0..=10.0).show_value(false),
+                );
+
+                ui.separator();
+                ui.label("Zoom:");
+                ui.add(
+                    egui::Slider::new(&mut self.zoom, 0.25..=4.0)
+                        .suffix("x")
+                        .step_by(0.05),
+                );
+
+                ui.separator();
+
+                if ui.button("+ Add Page").clicked() {
+                    self.pages.push(Page::default());
+                    self.status_msg = format!("Added Page {}", self.pages.len());
+                }
+
+                if ui.button("Reposition").clicked() {
+                    self.reposition_to_last_written();
+                }
+
+                if ui.button("Undo").clicked() {
+                    self.undo();
+                }
+
+                if ui.button("Clear Page").clicked() {
+                    self.pages[self.active_page].strokes.clear();
+                    self.active_stroke = None;
+                    self.status_msg = format!("Cleared Page {}", self.active_page + 1);
+                }
+
+                ui.separator();
+                if ui
+                    .selectable_label(
+                        self.layout_direction == LayoutDirection::Vertical,
+                        "Vertical Tiles",
+                    )
+                    .clicked()
+                {
+                    self.layout_direction = LayoutDirection::Vertical;
+                }
+                if ui
+                    .selectable_label(
+                        self.layout_direction == LayoutDirection::Horizontal,
+                        "Horizontal Tiles",
+                    )
+                    .clicked()
+                {
+                    self.layout_direction = LayoutDirection::Horizontal;
+                }
+
+                ui.separator();
+                ui.label("Tilt:");
+                ui.add(
+                    egui::Slider::new(&mut self.page_rotation, -180.0..=180.0)
+                        .smart_aim(false)
+                        .suffix("°"),
+                );
+
+                ui.separator();
+
+                if ui.button("Clear All").clicked() {
+                    self.pages = vec![Page::default()];
+                    self.active_page = 0;
+                    self.active_stroke = None;
+                    self.status_msg = "Cleared canvas".into();
+                }
+
+                ui.separator();
+
+                if ui.button("Export PDF").clicked() {
+                    self.save_pdf_dialog();
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(&self.status_msg);
+                });
+            });
+        });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(40, 42, 48)))
+            .show(ctx, |ui| self.show_pages(ui, navigating));
+
+        if self.confirm_quit {
+            let mut quit_without_save = false;
+            let mut cancel_quit = false;
+            let mut save_and_quit = false;
+
+            egui::Window::new("Quit PenNote?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("Are you sure you want to quit?");
+                    ui.label("Unsaved changes will be lost.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes (no save)").clicked() {
+                            quit_without_save = true;
+                        }
+                        if ui.button("No").clicked() {
+                            cancel_quit = true;
+                        }
+                        if ui.button("Save and quit").clicked() {
+                            save_and_quit = true;
+                        }
+                    });
+                });
+
+            if quit_without_save {
+                self.confirm_quit = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if cancel_quit {
+                self.confirm_quit = false;
+            } else if save_and_quit && self.save_pdf_dialog() {
+                self.confirm_quit = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "linux")]
+    let use_x11 =
+        std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 950.0])
+            .with_title("PenNote"),
+        #[cfg(target_os = "linux")]
+        event_loop_builder: use_x11.then(|| {
+            Box::new(
+                |builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>| {
+                    use winit::platform::x11::EventLoopBuilderExtX11;
+                    builder.with_x11();
+                },
+            ) as eframe::EventLoopBuilderHook
+        }),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "PenNote",
+        options,
+        Box::new(|_cc| Ok(Box::new(PenNoteApp::default()))),
+    )
+}
