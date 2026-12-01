@@ -28,7 +28,7 @@ A simple, lightweight pen-based note-taking app written in Rust with [egui](http
 ## Build and run
 
 ```bash
-git clone https://github.com/Adi-333/pennote.git
+git clone https://github.com/Adi-333/PenNote.git
 cd pennote
 cargo run --release
 ```
@@ -36,7 +36,7 @@ cargo run --release
 Or install just the binary (the temporary build files are removed afterward):
 
 ```bash
-cargo install --git https://github.com/Adi-333/pennote.git
+cargo install --git https://github.com/Adi-333/PenNote.git
 pennote
 ```
 
