@@ -2,6 +2,7 @@ use eframe::egui;
 use printpdf::*;
 use std::fs::File;
 use std::io::BufWriter;
+use std::time::{Duration, Instant};
 
 const A4_WIDTH_MM: f32 = 210.0;
 const A4_HEIGHT_MM: f32 = 297.0;
@@ -10,6 +11,8 @@ const PX_PER_MM: f32 = 3.0;
 const PAGE_WIDTH: f32 = A4_WIDTH_MM * PX_PER_MM;
 const PAGE_HEIGHT: f32 = A4_HEIGHT_MM * PX_PER_MM;
 const PAGE_GAP: f32 = 24.0;
+const GRID_SPACING: f32 = 15.0;
+const GRID_COLOR: egui::Color32 = egui::Color32::from_rgb(228, 232, 238);
 
 #[derive(Clone)]
 struct Stroke {
@@ -21,6 +24,38 @@ struct Stroke {
 #[derive(Default)]
 struct Page {
     strokes: Vec<Stroke>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DraftStroke {
+    points: Vec<[f32; 2]>,
+    color: [u8; 4],
+    thickness: f32,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct DraftPage {
+    #[serde(default)]
+    strokes: Vec<DraftStroke>,
+}
+
+fn default_show_grid() -> bool {
+    true
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Draft {
+    version: u32,
+    pages: Vec<DraftPage>,
+    current_color: [u8; 4],
+    current_thickness: f32,
+    zoom: f32,
+    pan_offset: [f32; 2],
+    layout_horizontal: bool,
+    page_rotation: f32,
+    last_written_page: Option<usize>,
+    #[serde(default = "default_show_grid")]
+    show_grid: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,12 +75,16 @@ struct PenNoteApp {
     canvas_rect: egui::Rect,
     layout_direction: LayoutDirection,
     status_msg: String,
+    temp_status: Option<(String, Instant)>,
     zoom_anchor: Option<egui::Pos2>,
     zoom_start_zoom: f32,
     page_rotation: f32,
     confirm_quit: bool,
     allow_close: bool,
     last_written_page: Option<usize>,
+    draft_path: Option<std::path::PathBuf>,
+    dirty: bool,
+    show_grid: bool,
 }
 
 impl Default for PenNoteApp {
@@ -61,12 +100,16 @@ impl Default for PenNoteApp {
             canvas_rect: egui::Rect::ZERO,
             layout_direction: LayoutDirection::Vertical,
             status_msg: String::from("Ready"),
+            temp_status: None,
             zoom_anchor: None,
             zoom_start_zoom: 1.0,
             page_rotation: 0.0,
             confirm_quit: false,
             allow_close: false,
             last_written_page: None,
+            draft_path: None,
+            dirty: false,
+            show_grid: true,
         }
     }
 }
@@ -161,10 +204,173 @@ impl PenNoteApp {
         }
     }
 
+    fn to_draft(&self) -> Draft {
+        Draft {
+            version: 1,
+            pages: self
+                .pages
+                .iter()
+                .map(|page| DraftPage {
+                    strokes: page
+                        .strokes
+                        .iter()
+                        .map(|stroke| DraftStroke {
+                            points: stroke.points.iter().map(|p| [p.x, p.y]).collect(),
+                            color: stroke.color.to_array(),
+                            thickness: stroke.thickness,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            current_color: self.current_color.to_array(),
+            current_thickness: self.current_thickness,
+            zoom: self.zoom,
+            pan_offset: [self.pan_offset.x, self.pan_offset.y],
+            layout_horizontal: self.layout_direction == LayoutDirection::Horizontal,
+            page_rotation: self.page_rotation,
+            last_written_page: self.last_written_page,
+            show_grid: self.show_grid,
+        }
+    }
+
+    fn apply_draft(&mut self, draft: Draft) {
+        let mut pages: Vec<Page> = draft
+            .pages
+            .into_iter()
+            .map(|page| Page {
+                strokes: page
+                    .strokes
+                    .into_iter()
+                    .map(|stroke| Stroke {
+                        points: stroke
+                            .points
+                            .into_iter()
+                            .map(|[x, y]| egui::pos2(x, y))
+                            .collect(),
+                        color: egui::Color32::from_rgba_premultiplied(
+                            stroke.color[0],
+                            stroke.color[1],
+                            stroke.color[2],
+                            stroke.color[3],
+                        ),
+                        thickness: stroke.thickness,
+                    })
+                    .collect(),
+            })
+            .collect();
+        if pages.is_empty() {
+            pages.push(Page::default());
+        }
+
+        self.pages = pages;
+        self.current_color = egui::Color32::from_rgba_premultiplied(
+            draft.current_color[0],
+            draft.current_color[1],
+            draft.current_color[2],
+            draft.current_color[3],
+        );
+        self.current_thickness = draft.current_thickness;
+        self.zoom = draft.zoom.clamp(0.25, 4.0);
+        self.pan_offset = egui::vec2(draft.pan_offset[0], draft.pan_offset[1]);
+        self.layout_direction = if draft.layout_horizontal {
+            LayoutDirection::Horizontal
+        } else {
+            LayoutDirection::Vertical
+        };
+        self.page_rotation = draft.page_rotation;
+        self.last_written_page = draft.last_written_page;
+        self.show_grid = draft.show_grid;
+        self.active_page = self
+            .last_written_page
+            .unwrap_or(0)
+            .min(self.pages.len() - 1);
+        self.active_stroke = None;
+    }
+
+    fn save_draft_to(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let draft = self.to_draft();
+        let json = serde_json::to_string_pretty(&draft).map_err(|e| e.to_string())?;
+        std::fs::write(path, json).map_err(|e| e.to_string())?;
+        self.draft_path = Some(path.to_path_buf());
+        self.dirty = false;
+        self.status_msg = format!("Draft saved to {}", path.display());
+        Ok(())
+    }
+
+    fn save_draft(&mut self) -> bool {
+        if let Some(path) = self.draft_path.clone() {
+            match self.save_draft_to(&path) {
+                Ok(()) => return true,
+                Err(e) => {
+                    self.status_msg = format!("Save error: {}", e);
+                    return false;
+                }
+            }
+        }
+        self.save_draft_dialog()
+    }
+
+    fn save_draft_dialog(&mut self) -> bool {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Draft")
+            .add_filter("PenNote Draft", &["pennote"]);
+        let file_name = self
+            .draft_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled.pennote");
+        dialog = dialog.set_file_name(file_name);
+
+        if let Some(path) = dialog.save_file() {
+            match self.save_draft_to(&path) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.status_msg = format!("Save error: {}", e);
+                    false
+                }
+            }
+        } else {
+            self.status_msg = "Save canceled".into();
+            false
+        }
+    }
+
+    fn load_draft_dialog(&mut self) -> bool {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open Draft")
+            .add_filter("PenNote Draft", &["pennote"])
+            .pick_file()
+        else {
+            self.status_msg = "Open canceled".into();
+            return false;
+        };
+
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str::<Draft>(&text).map_err(|e| e.to_string()))
+        {
+            Ok(draft) => {
+                self.apply_draft(draft);
+                self.draft_path = Some(path.clone());
+                self.dirty = false;
+                let message = format!("Loaded draft from {}", path.display());
+                self.status_msg = message.clone();
+                self.temp_status = Some((message, Instant::now() + Duration::from_secs(3)));
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!("Load error: {}", e);
+                false
+            }
+        }
+    }
+
     fn undo(&mut self) {
         self.active_stroke = None;
         if let Some(last_non_empty) = self.pages.iter_mut().rev().find(|p| !p.strokes.is_empty()) {
             last_non_empty.strokes.pop();
+            self.dirty = true;
             self.status_msg = "Undid last stroke".into();
         } else {
             self.status_msg = "Nothing to undo".into();
@@ -295,6 +501,34 @@ impl PenNoteApp {
                 egui::Stroke::new(1.0, border_color),
             ));
 
+            if self.show_grid {
+                let grid_stroke = egui::Stroke::new(1.0, GRID_COLOR);
+                let cols = (PAGE_WIDTH / GRID_SPACING).ceil() as usize;
+                let rows = (PAGE_HEIGHT / GRID_SPACING).ceil() as usize;
+                let mut grid_shapes = Vec::with_capacity(cols + rows + 2);
+                for i in 0..=cols {
+                    let x = (i as f32 * GRID_SPACING).min(PAGE_WIDTH);
+                    grid_shapes.push(egui::Shape::line_segment(
+                        [
+                            to_screen(egui::vec2(x, 0.0)),
+                            to_screen(egui::vec2(x, PAGE_HEIGHT)),
+                        ],
+                        grid_stroke,
+                    ));
+                }
+                for j in 0..=rows {
+                    let y = (j as f32 * GRID_SPACING).min(PAGE_HEIGHT);
+                    grid_shapes.push(egui::Shape::line_segment(
+                        [
+                            to_screen(egui::vec2(0.0, y)),
+                            to_screen(egui::vec2(PAGE_WIDTH, y)),
+                        ],
+                        grid_stroke,
+                    ));
+                }
+                painter.extend(grid_shapes);
+            }
+
             painter.text(
                 to_screen(egui::vec2(PAGE_WIDTH - 12.0, PAGE_HEIGHT - 10.0)),
                 egui::Align2::RIGHT_BOTTOM,
@@ -333,6 +567,7 @@ impl PenNoteApp {
                     thickness: self.current_thickness,
                 });
                 self.last_written_page = Some(page_idx);
+                self.dirty = true;
                 if page_idx == self.pages.len() - 1 {
                     auto_add_page = true;
                 }
@@ -363,6 +598,7 @@ impl PenNoteApp {
                 }
                 self.pages[page_idx].strokes.push(stroke);
                 self.last_written_page = Some(page_idx);
+                self.dirty = true;
                 if page_idx == self.pages.len() - 1 {
                     auto_add_page = true;
                 }
@@ -403,8 +639,20 @@ impl PenNoteApp {
 
 impl eframe::App for PenNoteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some((message, deadline)) = self.temp_status.clone() {
+            let now = Instant::now();
+            if now >= deadline {
+                if self.status_msg == message {
+                    self.status_msg.clear();
+                }
+                self.temp_status = None;
+            } else {
+                ctx.request_repaint_after(deadline - now);
+            }
+        }
+
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && !self.allow_close {
+        if close_requested && !self.allow_close && self.dirty {
             self.confirm_quit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -415,6 +663,22 @@ impl eframe::App for PenNoteApp {
         });
         if undo_shortcut {
             self.undo();
+        }
+
+        let save_shortcut = ctx.input(|i| {
+            let modifiers = i.modifiers;
+            (modifiers.ctrl || modifiers.command) && i.key_pressed(egui::Key::S)
+        });
+        if save_shortcut {
+            self.save_draft();
+        }
+
+        let open_shortcut = ctx.input(|i| {
+            let modifiers = i.modifiers;
+            (modifiers.ctrl || modifiers.command) && i.key_pressed(egui::Key::O)
+        });
+        if open_shortcut {
+            self.load_draft_dialog();
         }
 
         ctx.input_mut(|i| {
@@ -502,27 +766,45 @@ impl eframe::App for PenNoteApp {
                     });
                     if ui.add(btn).clicked() {
                         self.current_color = color;
+                        self.dirty = true;
                     }
                 }
 
                 ui.separator();
                 ui.label("Size:");
-                ui.add(
-                    egui::Slider::new(&mut self.current_thickness, 1.0..=10.0).show_value(false),
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.current_thickness, 1.0..=10.0)
+                            .show_value(false),
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
 
                 ui.separator();
                 ui.label("Zoom:");
-                ui.add(
-                    egui::Slider::new(&mut self.zoom, 0.25..=4.0)
-                        .suffix("x")
-                        .step_by(0.05),
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.zoom, 0.25..=4.0)
+                            .suffix("x")
+                            .step_by(0.05),
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+
+                ui.separator();
+                if ui.checkbox(&mut self.show_grid, "Grid").changed() {
+                    self.dirty = true;
+                }
 
                 ui.separator();
 
                 if ui.button("+ Add Page").clicked() {
                     self.pages.push(Page::default());
+                    self.dirty = true;
                     self.status_msg = format!("Added Page {}", self.pages.len());
                 }
 
@@ -537,6 +819,7 @@ impl eframe::App for PenNoteApp {
                 if ui.button("Clear Page").clicked() {
                     self.pages[self.active_page].strokes.clear();
                     self.active_stroke = None;
+                    self.dirty = true;
                     self.status_msg = format!("Cleared Page {}", self.active_page + 1);
                 }
 
@@ -549,6 +832,7 @@ impl eframe::App for PenNoteApp {
                     .clicked()
                 {
                     self.layout_direction = LayoutDirection::Vertical;
+                    self.dirty = true;
                 }
                 if ui
                     .selectable_label(
@@ -558,15 +842,21 @@ impl eframe::App for PenNoteApp {
                     .clicked()
                 {
                     self.layout_direction = LayoutDirection::Horizontal;
+                    self.dirty = true;
                 }
 
                 ui.separator();
                 ui.label("Tilt:");
-                ui.add(
-                    egui::Slider::new(&mut self.page_rotation, -180.0..=180.0)
-                        .smart_aim(false)
-                        .suffix("°"),
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.page_rotation, -180.0..=180.0)
+                            .smart_aim(false)
+                            .suffix("°"),
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
 
                 ui.separator();
 
@@ -574,10 +864,19 @@ impl eframe::App for PenNoteApp {
                     self.pages = vec![Page::default()];
                     self.active_page = 0;
                     self.active_stroke = None;
+                    self.dirty = true;
                     self.status_msg = "Cleared canvas".into();
                 }
 
                 ui.separator();
+
+                if ui.button("Open Draft").clicked() {
+                    self.load_draft_dialog();
+                }
+
+                if ui.button("Save Draft").clicked() {
+                    self.save_draft();
+                }
 
                 if ui.button("Export PDF").clicked() {
                     self.save_pdf_dialog();
@@ -604,16 +903,25 @@ impl eframe::App for PenNoteApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label("Are you sure you want to quit?");
-                    ui.label("Unsaved changes will be lost.");
+                    if let Some(path) = &self.draft_path {
+                        ui.label(format!(
+                            "Your unsaved changes will be lost unless you save the draft to \"{}\".",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("your draft")
+                        ));
+                    } else {
+                        ui.label("Your unsaved changes will be lost unless you save a draft.");
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Yes (no save)").clicked() {
+                        if ui.button("Quit without saving").clicked() {
                             quit_without_save = true;
                         }
-                        if ui.button("No").clicked() {
+                        if ui.button("Cancel").clicked() {
                             cancel_quit = true;
                         }
-                        if ui.button("Save and quit").clicked() {
+                        if ui.button("Save draft and quit").clicked() {
                             save_and_quit = true;
                         }
                     });
@@ -625,7 +933,7 @@ impl eframe::App for PenNoteApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if cancel_quit {
                 self.confirm_quit = false;
-            } else if save_and_quit && self.save_pdf_dialog() {
+            } else if save_and_quit && self.save_draft() {
                 self.confirm_quit = false;
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

@@ -1,3 +1,5 @@
+> Note: This project is made using AI assistants (claude and opencode), Only the testing part is done by me
+
 # PenNote
 
 A simple, lightweight pen-based note-taking app written in Rust with [egui](https://github.com/emilk/egui). Draw on A4 pages with a mouse or pen tablet, and export your notes as a PDF.
@@ -8,6 +10,7 @@ A simple, lightweight pen-based note-taking app written in Rust with [egui](http
 - Multiple A4 pages, arranged in vertical or horizontal tiles
 - Zoom (0.25x to 4x) and pan around the canvas
 - Page tilt from -180° to 180°
+- Save and reopen drafts (`.pennote` files) to continue where you left off
 - Export all pages to a PDF
 
 ## Controls
@@ -16,6 +19,8 @@ A simple, lightweight pen-based note-taking app written in Rust with [egui](http
 | --- | --- |
 | Draw | Left click / pen tip |
 | Undo | `Ctrl + Z` or the **Undo** button |
+| Save draft | `Ctrl + S` or the **Save Draft** button |
+| Open draft | `Ctrl + O` or the **Open Draft** button |
 | Reposition | Click **Reposition** to jump back to the last page you wrote on |
 | Pan | Hold `Space` and drag, or hold a pen side button / middle / right mouse button and drag |
 | Zoom | Hold `Ctrl` + pen side button / middle / right mouse button and drag, or use the **Zoom** slider |
