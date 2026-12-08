@@ -2,6 +2,8 @@ use eframe::egui;
 use printpdf::*;
 use std::fs::File;
 use std::io::BufWriter;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const A4_WIDTH_MM: f32 = 210.0;
@@ -64,6 +66,12 @@ enum LayoutDirection {
     Horizontal,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Pen,
+    Eraser,
+}
+
 struct PenNoteApp {
     pages: Vec<Page>,
     active_page: usize,
@@ -85,6 +93,10 @@ struct PenNoteApp {
     draft_path: Option<std::path::PathBuf>,
     dirty: bool,
     show_grid: bool,
+    tool: Tool,
+    tool_before_eraser_hold: Option<Tool>,
+    pen_eraser_tool_active: bool,
+    pen_eraser_active: Arc<AtomicBool>,
 }
 
 impl Default for PenNoteApp {
@@ -110,6 +122,10 @@ impl Default for PenNoteApp {
             draft_path: None,
             dirty: false,
             show_grid: true,
+            tool: Tool::Pen,
+            tool_before_eraser_hold: None,
+            pen_eraser_tool_active: false,
+            pen_eraser_active: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -128,6 +144,21 @@ fn rotated_page_size(degrees: f32, zoom: f32) -> egui::Vec2 {
 }
 
 impl PenNoteApp {
+    fn erase_at(&mut self, page_idx: usize, pos: egui::Pos2, radius: f32) -> bool {
+        let page = &mut self.pages[page_idx];
+        let before = page.strokes.len();
+        page.strokes.retain(|stroke| {
+            let hit_radius = radius + stroke.thickness * 0.5;
+            !stroke.points.iter().any(|p| p.distance(pos) <= hit_radius)
+        });
+        let removed = before != page.strokes.len();
+        if removed {
+            self.dirty = true;
+            self.last_written_page = Some(page_idx);
+        }
+        removed
+    }
+
     fn export_pdf(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         let (doc, page1, layer1) = PdfDocument::new(
             "PenNote Export",
@@ -136,6 +167,16 @@ impl PenNoteApp {
             "Layer 1",
         );
 
+        let grid_color = Color::Rgb(Rgb::new(
+            GRID_COLOR.r() as f32 / 255.0,
+            GRID_COLOR.g() as f32 / 255.0,
+            GRID_COLOR.b() as f32 / 255.0,
+            None,
+        ));
+        let grid_thickness = (1.0 / PX_PER_MM) * 2.83465;
+        let cols = (PAGE_WIDTH / GRID_SPACING).ceil() as usize;
+        let rows = (PAGE_HEIGHT / GRID_SPACING).ceil() as usize;
+
         for (idx, page) in self.pages.iter().enumerate() {
             let current_layer = if idx == 0 {
                 doc.get_page(page1).get_layer(layer1)
@@ -143,6 +184,34 @@ impl PenNoteApp {
                 let (p, l) = doc.add_page(Mm(A4_WIDTH_MM), Mm(A4_HEIGHT_MM), "Layer 1");
                 doc.get_page(p).get_layer(l)
             };
+
+            if self.show_grid {
+                current_layer.set_outline_color(grid_color.clone());
+                current_layer.set_outline_thickness(grid_thickness);
+
+                let bottom_mm = A4_HEIGHT_MM - PAGE_HEIGHT / PX_PER_MM;
+                for i in 0..=cols {
+                    let x_mm = (i as f32 * GRID_SPACING).min(PAGE_WIDTH) / PX_PER_MM;
+                    current_layer.add_line(Line {
+                        points: vec![
+                            (Point::new(Mm(x_mm), Mm(A4_HEIGHT_MM)), false),
+                            (Point::new(Mm(x_mm), Mm(bottom_mm)), false),
+                        ],
+                        is_closed: false,
+                    });
+                }
+                for j in 0..=rows {
+                    let y_mm =
+                        A4_HEIGHT_MM - (j as f32 * GRID_SPACING).min(PAGE_HEIGHT) / PX_PER_MM;
+                    current_layer.add_line(Line {
+                        points: vec![
+                            (Point::new(Mm(0.0), Mm(y_mm)), false),
+                            (Point::new(Mm(A4_WIDTH_MM), Mm(y_mm)), false),
+                        ],
+                        is_closed: false,
+                    });
+                }
+            }
 
             for stroke in &page.strokes {
                 if stroke.points.len() < 2 {
@@ -537,20 +606,28 @@ impl PenNoteApp {
                 egui::Color32::from_gray(160),
             );
 
+            let eraser_radius = (self.current_thickness * 2.5).max(6.0);
             if !navigating && response.drag_started() {
                 self.active_page = page_idx;
                 if let Some(pos) = response.interact_pointer_pos()
                     && let local_pos = to_local(pos)
                     && in_page(local_pos)
                 {
-                    self.active_stroke = Some((
-                        page_idx,
-                        Stroke {
-                            points: vec![local_pos],
-                            color: self.current_color,
-                            thickness: self.current_thickness,
-                        },
-                    ));
+                    match self.tool {
+                        Tool::Pen => {
+                            self.active_stroke = Some((
+                                page_idx,
+                                Stroke {
+                                    points: vec![local_pos],
+                                    color: self.current_color,
+                                    thickness: self.current_thickness,
+                                },
+                            ));
+                        }
+                        Tool::Eraser => {
+                            self.erase_at(page_idx, local_pos, eraser_radius);
+                        }
+                    }
                 }
             } else if !navigating
                 && response.clicked()
@@ -560,31 +637,47 @@ impl PenNoteApp {
                 && in_page(local_pos)
             {
                 self.active_page = page_idx;
-                let p = local_pos;
-                self.pages[page_idx].strokes.push(Stroke {
-                    points: vec![p, egui::pos2(p.x + 0.01, p.y + 0.01)],
-                    color: self.current_color,
-                    thickness: self.current_thickness,
-                });
-                self.last_written_page = Some(page_idx);
-                self.dirty = true;
-                if page_idx == self.pages.len() - 1 {
-                    auto_add_page = true;
+                match self.tool {
+                    Tool::Pen => {
+                        let p = local_pos;
+                        self.pages[page_idx].strokes.push(Stroke {
+                            points: vec![p, egui::pos2(p.x + 0.01, p.y + 0.01)],
+                            color: self.current_color,
+                            thickness: self.current_thickness,
+                        });
+                        self.last_written_page = Some(page_idx);
+                        self.dirty = true;
+                        if page_idx == self.pages.len() - 1 {
+                            auto_add_page = true;
+                        }
+                    }
+                    Tool::Eraser => {
+                        self.erase_at(page_idx, local_pos, eraser_radius);
+                    }
                 }
             } else if !navigating
                 && response.dragged()
-                && let Some((active_idx, ref mut stroke)) = self.active_stroke
-                && active_idx == page_idx
                 && let Some(pos) = response.interact_pointer_pos()
             {
                 let local_pos = to_local(pos);
-                if in_page(local_pos)
-                    && stroke
-                        .points
-                        .last()
-                        .is_none_or(|last| last.distance(local_pos) > 0.5)
-                {
-                    stroke.points.push(local_pos);
+                match self.tool {
+                    Tool::Pen => {
+                        if let Some((active_idx, ref mut stroke)) = self.active_stroke
+                            && active_idx == page_idx
+                            && in_page(local_pos)
+                            && stroke
+                                .points
+                                .last()
+                                .is_none_or(|last| last.distance(local_pos) > 0.5)
+                        {
+                            stroke.points.push(local_pos);
+                        }
+                    }
+                    Tool::Eraser => {
+                        if in_page(local_pos) {
+                            self.erase_at(page_idx, local_pos, eraser_radius);
+                        }
+                    }
                 }
             } else if !navigating
                 && (response.drag_stopped() || response.clicked())
@@ -621,13 +714,26 @@ impl PenNoteApp {
                 && in_page(to_local(pos))
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                let radius = (self.current_thickness * zoom * 0.5).max(1.0);
-                painter.circle(
-                    pos,
-                    radius,
-                    egui::Color32::TRANSPARENT,
-                    egui::Stroke::new(1.0, self.current_color),
-                );
+                match self.tool {
+                    Tool::Pen => {
+                        let radius = (self.current_thickness * zoom * 0.5).max(1.0);
+                        painter.circle(
+                            pos,
+                            radius,
+                            egui::Color32::TRANSPARENT,
+                            egui::Stroke::new(1.0, self.current_color),
+                        );
+                    }
+                    Tool::Eraser => {
+                        let radius = eraser_radius * zoom;
+                        painter.circle(
+                            pos,
+                            radius,
+                            egui::Color32::from_rgba_unmultiplied(255, 120, 120, 20),
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(200, 80, 80)),
+                        );
+                    }
+                }
             }
         }
 
@@ -681,21 +787,69 @@ impl eframe::App for PenNoteApp {
             self.load_draft_dialog();
         }
 
+        let eraser_toggle = ctx.input(|i| i.key_pressed(egui::Key::E) && !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt);
+        if eraser_toggle {
+            self.tool = match self.tool {
+                Tool::Pen => {
+                    self.status_msg = "Eraser".into();
+                    Tool::Eraser
+                }
+                Tool::Eraser => {
+                    self.status_msg = "Pen".into();
+                    Tool::Pen
+                }
+            };
+            self.active_stroke = None;
+        }
+
         ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
         });
         let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
         let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-        let pen_button_down = ctx.input(|i| {
-            i.pointer.middle_down()
-                || i.pointer.secondary_down()
-                || i.pointer.button_down(egui::PointerButton::Extra1)
+        let pen_eraser_button_down = ctx.input(|i| {
+            i.pointer.button_down(egui::PointerButton::Extra1)
                 || i.pointer.button_down(egui::PointerButton::Extra2)
         });
-        let zooming = ctrl_down && pen_button_down && !space_down;
-        let panning = space_down || (pen_button_down && !ctrl_down);
+        let pan_button_down =
+            ctx.input(|i| i.pointer.middle_down() || i.pointer.secondary_down()) || pen_eraser_button_down;
+
+        // Hardware/tool-type eraser (e.g. Huion BTN_TOOL_RUBBER): detect via evdev watcher.
+        let hw_eraser = self.pen_eraser_active.load(Ordering::Relaxed);
+        let want_temp_eraser = pen_eraser_button_down || hw_eraser;
+        if want_temp_eraser {
+            if self.tool_before_eraser_hold.is_none() {
+                self.tool_before_eraser_hold = Some(self.tool);
+                self.tool = Tool::Eraser;
+                self.active_stroke = None;
+            }
+            self.pen_eraser_tool_active = hw_eraser;
+            self.status_msg = if hw_eraser {
+                "Eraser (pen tool)".into()
+            } else {
+                "Eraser (hold)".into()
+            };
+        } else if self.tool_before_eraser_hold.is_some() && (self.pen_eraser_tool_active || !hw_eraser) {
+            // Release temp eraser hold (button or pen tool-type).
+            if let Some(prev) = self.tool_before_eraser_hold.take() {
+                self.tool = prev;
+                self.status_msg = match self.tool {
+                    Tool::Pen => "Pen".into(),
+                    Tool::Eraser => "Eraser".into(),
+                };
+            }
+            self.pen_eraser_tool_active = false;
+        } else {
+            self.pen_eraser_tool_active = false;
+        }
+
+        let navigating_blocked_by_eraser = want_temp_eraser;
+        let zooming = ctrl_down && pan_button_down && !space_down && !navigating_blocked_by_eraser;
+        let panning = space_down || (pan_button_down && !ctrl_down && !navigating_blocked_by_eraser);
         let navigating = panning || zooming;
         let pointer_delta = ctx.input(|i| i.pointer.delta());
+
+
 
         if zooming {
             if self.zoom_anchor.is_none() {
@@ -750,6 +904,25 @@ impl eframe::App for PenNoteApp {
                 ui.heading("PenNote");
                 ui.separator();
 
+                let eraser_selected = self.tool == Tool::Eraser;
+                let eraser_btn = egui::Button::new("Eraser").fill(if eraser_selected {
+                    egui::Color32::from_rgb(200, 80, 80)
+                } else {
+                    egui::Color32::TRANSPARENT
+                });
+                if ui.add(eraser_btn).clicked() {
+                    self.tool = if eraser_selected {
+                        self.status_msg = "Pen".into();
+                        Tool::Pen
+                    } else {
+                        self.status_msg = "Eraser".into();
+                        Tool::Eraser
+                    };
+                    self.active_stroke = None;
+                }
+
+                ui.separator();
+
                 let colors = [
                     ("Black", egui::Color32::from_rgb(20, 20, 25)),
                     ("Blue", egui::Color32::from_rgb(25, 90, 210)),
@@ -766,6 +939,7 @@ impl eframe::App for PenNoteApp {
                     });
                     if ui.add(btn).clicked() {
                         self.current_color = color;
+                        self.tool = Tool::Pen;
                         self.dirty = true;
                     }
                 }
@@ -942,10 +1116,105 @@ impl eframe::App for PenNoteApp {
     }
 }
 
+
+#[cfg(target_os = "linux")]
+fn spawn_pen_eraser_watcher(eraser_active: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct InputEvent {
+            tv_sec: i64,
+            tv_usec: i64,
+            type_: u16,
+            code: u16,
+            value: i32,
+        }
+
+        const EV_KEY: u16 = 1;
+        const BTN_TOOL_PEN: u16 = 320;
+        const BTN_TOOL_RUBBER: u16 = 321;
+        const O_NONBLOCK: i32 = 0o4000;
+
+        let mut files: Vec<(String, File)> = Vec::new();
+        let mut last_scan = std::time::Instant::now() - Duration::from_secs(10);
+        let mut buf = [0u8; std::mem::size_of::<InputEvent>() * 64];
+
+        loop {
+            if last_scan.elapsed() > Duration::from_secs(2) {
+                last_scan = std::time::Instant::now();
+                if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+                        if !name.starts_with("event") {
+                            continue;
+                        }
+                        let path_s = path.to_string_lossy().to_string();
+                        if files.iter().any(|(p, _)| p == &path_s) {
+                            continue;
+                        }
+                        if let Ok(f) = std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(O_NONBLOCK)
+                            .open(&path)
+                        {
+                            files.push((path_s, f));
+                        }
+                    }
+                }
+            }
+
+            let mut saw_rubber: Option<bool> = None;
+            for (path, f) in &mut files {
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(n) if n >= std::mem::size_of::<InputEvent>() => {
+                            let count = n / std::mem::size_of::<InputEvent>();
+                            for i in 0..count {
+                                let off = i * std::mem::size_of::<InputEvent>();
+                                let ev = unsafe {
+                                    std::ptr::read_unaligned(buf[off..].as_ptr() as *const InputEvent)
+                                };
+                                if ev.type_ != EV_KEY {
+                                    continue;
+                                }
+                                let is_tool = matches!(ev.code, BTN_TOOL_PEN | BTN_TOOL_RUBBER);
+                                if is_tool {
+                                    let active = ev.value != 0;
+                                    if ev.code == BTN_TOOL_RUBBER {
+                                        saw_rubber = Some(active);
+                                    }
+                                    let _ = (&path, active, ev.code, ev.value);
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+
+            if let Some(active) = saw_rubber {
+                eraser_active.store(active, Ordering::Relaxed);
+            }
+
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_pen_eraser_watcher(_eraser_active: Arc<AtomicBool>) {}
+
 fn main() -> eframe::Result<()> {
     #[cfg(target_os = "linux")]
     let use_x11 =
         std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some();
+
+    let pen_eraser_active = Arc::new(AtomicBool::new(false));
+    spawn_pen_eraser_watcher(pen_eraser_active.clone());
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -966,6 +1235,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PenNote",
         options,
-        Box::new(|_cc| Ok(Box::new(PenNoteApp::default()))),
+        Box::new(move |_cc| {
+            Ok(Box::new(PenNoteApp {
+                pen_eraser_active,
+                ..PenNoteApp::default()
+            }))
+        }),
     )
 }

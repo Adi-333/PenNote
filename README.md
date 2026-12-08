@@ -7,6 +7,7 @@ A simple, lightweight pen-based note-taking app written in Rust with [egui](http
 ## Features
 
 - Freehand drawing with pen colors (black, blue, red, green) and adjustable stroke size
+- Eraser tool (toggle button or `E` key), with pen upper-button hold-to-erase support
 - Multiple A4 pages, arranged in vertical or horizontal tiles
 - Zoom (0.25x to 4x) and pan around the canvas
 - Page tilt from -180° to 180°
@@ -18,12 +19,13 @@ A simple, lightweight pen-based note-taking app written in Rust with [egui](http
 | Action | How |
 | --- | --- |
 | Draw | Left click / pen tip |
+| Erase | Press `E` or click **Eraser**; hold pen upper/side button to erase temporarily |
 | Undo | `Ctrl + Z` or the **Undo** button |
 | Save draft | `Ctrl + S` or the **Save Draft** button |
 | Open draft | `Ctrl + O` or the **Open Draft** button |
 | Reposition | Click **Reposition** to jump back to the last page you wrote on |
-| Pan | Hold `Space` and drag, or hold a pen side button / middle / right mouse button and drag |
-| Zoom | Hold `Ctrl` + pen side button / middle / right mouse button and drag, or use the **Zoom** slider |
+| Pan | Hold `Space` and drag, or hold middle / right mouse button and drag |
+| Zoom | Hold `Ctrl` + middle / right mouse button and drag, or use the **Zoom** slider |
 
 ## Requirements
 
