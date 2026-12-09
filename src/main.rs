@@ -446,11 +446,33 @@ impl PenNoteApp {
         }
     }
 
-    fn reposition_to_last_written(&mut self) {
-        let Some(page_idx) = self.last_written_page else {
-            self.status_msg = "No written page yet".into();
+    fn set_zoom_around(&mut self, new_zoom: f32, anchor_screen: egui::Pos2) {
+        let old_zoom = self.zoom.clamp(0.25, 4.0);
+        let new_zoom = new_zoom.clamp(0.25, 4.0);
+        let delta = (new_zoom - old_zoom).abs();
+        let rel = delta / old_zoom.max(0.001);
+        if delta < 0.003 && rel < 0.003 {
+            return;
+        }
+        let canvas = if self.canvas_rect.width() > 0.0 && self.canvas_rect.height() > 0.0 {
+            self.canvas_rect
+        } else {
+            self.zoom = new_zoom;
             return;
         };
+        let center = canvas.center();
+        let layout_origin = match self.layout_direction {
+            LayoutDirection::Vertical => egui::vec2(0.0, canvas.top() - center.y),
+            LayoutDirection::Horizontal => egui::vec2(canvas.left() - center.x, 0.0),
+        };
+        let scale = new_zoom / old_zoom;
+        let anchor = anchor_screen - center - layout_origin;
+        self.pan_offset = anchor * (1.0 - scale) + self.pan_offset * scale;
+        self.zoom = new_zoom;
+    }
+
+    fn reposition_to_last_written(&mut self) {
+        let page_idx = self.last_written_page.unwrap_or(0).min(self.pages.len().saturating_sub(1));
         let Some(canvas) = (self.canvas_rect.width() > 0.0).then_some(self.canvas_rect) else {
             self.status_msg = "Canvas not ready".into();
             return;
@@ -483,9 +505,13 @@ impl PenNoteApp {
         if let Some(base_center) = target_base_center {
             self.pan_offset = canvas.center() - base_center;
             self.active_page = page_idx;
-            self.status_msg = format!("Repositioned to Page {}", page_idx + 1);
+            self.status_msg = if self.last_written_page.is_some() {
+                format!("Repositioned to Page {}", page_idx + 1)
+            } else {
+                "Repositioned to Page 1".into()
+            };
         } else {
-            self.status_msg = "Last written page not found".into();
+            self.status_msg = "Page not found".into();
         }
     }
 
@@ -848,8 +874,14 @@ impl eframe::App for PenNoteApp {
         let panning = space_down || (pan_button_down && !ctrl_down && !navigating_blocked_by_eraser);
         let navigating = panning || zooming;
         let pointer_delta = ctx.input(|i| i.pointer.delta());
-
-
+        let (scroll_delta, pinch_zoom, pointer_pos) = ctx.input(|i| {
+            let zoom = i.multi_touch().map(|mt| mt.zoom_delta).unwrap_or(1.0);
+            (
+                i.smooth_scroll_delta,
+                zoom,
+                i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()),
+            )
+        });
 
         if zooming {
             if self.zoom_anchor.is_none() {
@@ -861,16 +893,6 @@ impl eframe::App for PenNoteApp {
                     });
                 self.zoom_start_zoom = self.zoom;
             }
-            let canvas = if self.canvas_rect.width() > 0.0 {
-                self.canvas_rect
-            } else {
-                ctx.screen_rect()
-            };
-            let center = canvas.center();
-            let layout_origin = match self.layout_direction {
-                LayoutDirection::Vertical => egui::vec2(0.0, canvas.top() - center.y),
-                LayoutDirection::Horizontal => egui::vec2(canvas.left() - center.x, 0.0),
-            };
             if let Some(anchor_pos) = self.zoom_anchor {
                 let current_pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(anchor_pos);
                 let drag = current_pos - anchor_pos;
@@ -879,25 +901,39 @@ impl eframe::App for PenNoteApp {
                 } else {
                     -drag.y
                 };
-                let old_zoom = self.zoom;
-                let new_zoom = (self.zoom_start_zoom * (dist * 0.005).exp()).clamp(0.25, 4.0);
-                let scale = new_zoom / old_zoom;
-                let anchor = anchor_pos - center - layout_origin;
-                self.pan_offset = anchor * (1.0 - scale) + self.pan_offset * scale;
-                self.zoom = new_zoom;
+                if dist.abs() < 2.0 {
+                    // ignore tiny pointer jitter
+                } else {
+                    let new_zoom = (self.zoom_start_zoom * (dist * 0.005).exp()).clamp(0.25, 4.0);
+                    self.set_zoom_around(new_zoom, anchor_pos);
+                }
             }
             self.active_stroke = None;
         } else {
             self.zoom_anchor = None;
+
+            let canvas = if self.canvas_rect.width() > 0.0 {
+                self.canvas_rect
+            } else {
+                ctx.screen_rect()
+            };
+            let anchor = pointer_pos.unwrap_or_else(|| canvas.center());
+            if (pinch_zoom - 1.0).abs() > 0.01 {
+                self.set_zoom_around(self.zoom * pinch_zoom, anchor);
+                self.active_stroke = None;
+            } else if ctrl_down && scroll_delta.y.abs() > 0.2 {
+                let factor = (scroll_delta.y * 0.008).exp();
+                self.set_zoom_around(self.zoom * factor, anchor);
+                self.active_stroke = None;
+            } else if !ctrl_down && scroll_delta != egui::Vec2::ZERO {
+                self.pan_offset -= scroll_delta;
+            }
         }
 
         if panning {
             self.pan_offset += pointer_delta;
             self.active_stroke = None;
         }
-
-        let scroll_delta = ctx.input(|i| i.smooth_scroll_delta);
-        self.pan_offset -= scroll_delta;
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -958,14 +994,21 @@ impl eframe::App for PenNoteApp {
 
                 ui.separator();
                 ui.label("Zoom:");
+                let mut zoom_slider = self.zoom;
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.zoom, 0.25..=4.0)
+                        egui::Slider::new(&mut zoom_slider, 0.25..=4.0)
                             .suffix("x")
                             .step_by(0.05),
                     )
                     .changed()
                 {
+                    let canvas = if self.canvas_rect.width() > 0.0 {
+                        self.canvas_rect
+                    } else {
+                        ui.ctx().screen_rect()
+                    };
+                    self.set_zoom_around(zoom_slider, canvas.center());
                     self.dirty = true;
                 }
 
